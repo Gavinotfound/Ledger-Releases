@@ -1,0 +1,84 @@
+name: Verify and promote Windows update
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Signed prerelease tag
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency: ledger-windows-publish
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  verify:
+    if: github.event.release.prerelease || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    outputs:
+      digest: ${{ steps.validate.outputs.digest }}
+    steps:
+      - name: Fetch the candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Bad tag" }
+          gh release download $env:TAG -p "Ledger-$($env:TAG.Substring(1))-Windows-x64.zip" -p update.json
+      - name: Verify signature and exact archive
+        id: validate
+        shell: pwsh
+        run: |
+          @'
+          const { readFileSync, appendFileSync } = require('node:fs')
+          const { verify, createHash } = require('node:crypto')
+          const key = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8TN8t8JLrK7S4Tz1AEXowRjWLkHZseSVVtpRa4lgZ7A=\n-----END PUBLIC KEY-----"
+          const { version, sha256, signature } = JSON.parse(readFileSync('update.json'))
+          if ('v'+version !== process.env.TAG || !verify(null, Buffer.from('Ledger-Windows-x64 '+version+' '+sha256), key, Buffer.from(signature,'base64'))) throw Error('Invalid signature')
+          const digest = createHash('sha256').update(readFileSync('Ledger-'+version+'-Windows-x64.zip')).digest('hex')
+          if (digest !== sha256) throw Error('Unexpected package')
+          appendFileSync(process.env.GITHUB_OUTPUT, 'digest='+digest+'\n')
+          '@ | node
+          if ($LASTEXITCODE) { throw 'Invalid update' }
+      - name: Run the shipped Windows runtime with synthetic data
+        shell: pwsh
+        run: |
+          Expand-Archive -Path *.zip -DestinationPath .
+          Set-Location Ledger
+          .\runtime\python.exe -B -X utf8 scripts\check_month.py
+          if ($LASTEXITCODE) { throw 'Accounting check failed' }
+          .\runtime\python.exe -B -c "from ledger import api, updates; from keyring.backends.Windows import WinVaultKeyring; assert WinVaultKeyring.priority > 0"
+          if ($LASTEXITCODE) { throw 'Runtime check failed' }
+          $exe = Start-Process .\Ledger.exe -PassThru
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          while (!(Test-Path "$env:LOCALAPPDATA\Ledger\ledger.sqlite")) {
+            if ($exe.HasExited -or $watch.Elapsed.TotalSeconds -gt 90) { throw 'Windows app did not load its test book' }
+            Start-Sleep -Milliseconds 400
+          }
+          $exe.Refresh()
+          if (!$exe.CloseMainWindow() -or !$exe.WaitForExit(20000)) { throw 'Window did not close' }
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Promote only the tested release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isPrerelease --jq '.isPrerelease')" = true
+          file="Ledger-${TAG#v}-Windows-x64.zip"
+          gh release download "$TAG" -p "$file"
+          echo "$DIGEST  $file" | sha256sum -c -
+          latest=$(gh release list --exclude-pre-releases --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' | sort -V | tail -1)
+          if [ -n "$latest" ]; then
+            test "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -1)" = "$TAG"
+          fi
+          gh release edit "$TAG" --prerelease=false --latest
